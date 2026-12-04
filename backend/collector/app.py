@@ -972,6 +972,73 @@ def create_app(test_config=None):
             if db is not None:
                 db.close()
 
+    def _project_family_tokens(family_ids, members, reuse_records, db, include_reuse_details=False):
+        reused_map = {r.token_hash: r for r in reuse_records}
+        lifecycle_events = (
+            db.query(Event)
+            .filter(
+                Event.token_family.in_(family_ids),
+                Event.event_type.in_(["logout", "token_revoked", "token_expired"]),
+            )
+            .order_by(Event.time.asc())
+            .all()
+        )
+        revoked_families = set()
+        revoked_tokens = set()
+        expired_tokens = set()
+        for ev in lifecycle_events:
+            if ev.event_type == "logout" and ev.token_family:
+                revoked_families.add(ev.token_family)
+                if ev.token_hash:
+                    revoked_tokens.add(ev.token_hash)
+            elif ev.event_type == "token_revoked":
+                if ev.token_hash:
+                    revoked_tokens.add(ev.token_hash)
+                elif ev.token_family:
+                    revoked_families.add(ev.token_family)
+            elif ev.event_type == "token_expired" and ev.token_hash:
+                expired_tokens.add(ev.token_hash)
+
+        families_dict = {fam_id: [] for fam_id in family_ids}
+        session_states = {
+            fam_id: ("revoked" if fam_id in revoked_families else "active")
+            for fam_id in family_ids
+        }
+        for m in members:
+            fam_id = m.token_family
+            if fam_id not in families_dict:
+                continue
+            if m.token_hash in reused_map:
+                refresh_state = "reused"
+            elif m.is_rotated:
+                refresh_state = "rotated"
+            elif m.token_hash in revoked_tokens or fam_id in revoked_families:
+                refresh_state = "revoked"
+            elif m.token_hash in expired_tokens:
+                refresh_state = "expired"
+            else:
+                refresh_state = "active"
+
+            item = {
+                "token_hash": m.token_hash,
+                "token_family": m.token_family,
+                "parent_token_hash": m.parent_token_hash,
+                "is_rotated": m.is_rotated,
+                "rotated_at": m.rotated_at,
+                "superseded_by": m.superseded_by,
+                "user_id": m.user_id,
+                "status": refresh_state,
+                "refresh_token_state": refresh_state,
+                "session_state": session_states.get(fam_id, "unknown"),
+            }
+            if include_reuse_details:
+                item["reuse_details"] = {
+                    "reused_at": reused_map[m.token_hash].reused_at,
+                    "attempted_event_id": reused_map[m.token_hash].attempted_event_id,
+                } if m.token_hash in reused_map else None
+            families_dict[fam_id].append(item)
+        return families_dict, session_states
+
     @app.route("/api/families", methods=["GET", "OPTIONS"])
     @require_auth({"read", "ingest", "admin"})
     def get_families():
@@ -988,28 +1055,8 @@ def create_app(test_config=None):
                 return jsonify({}), 200
 
             members = db.query(TokenFamilyMember).filter(TokenFamilyMember.token_family.in_(family_ids)).all()
-            families_dict = {fam_id: [] for fam_id in family_ids}
-            for m in members:
-                fam_id = m.token_family
-                if fam_id in families_dict:
-                    families_dict[fam_id].append({
-                        "token_hash": m.token_hash,
-                        "token_family": m.token_family,
-                        "parent_token_hash": m.parent_token_hash,
-                        "is_rotated": m.is_rotated,
-                        "rotated_at": m.rotated_at,
-                        "superseded_by": m.superseded_by,
-                        "user_id": m.user_id,
-                        "status": "rotated" if m.is_rotated else "active"
-                    })
-
-            # Check reuse records to mark reused status
             reuse_records = db.query(TokenReuseRecord).filter(TokenReuseRecord.token_family.in_(family_ids)).all()
-            reused_hashes = {r.token_hash for r in reuse_records}
-            for fam_id, token_list in families_dict.items():
-                for tok in token_list:
-                    if tok["token_hash"] in reused_hashes:
-                        tok["status"] = "reused"
+            families_dict, _ = _project_family_tokens(family_ids, members, reuse_records, db)
 
             return jsonify(families_dict), 200
         except Exception as e:
@@ -1034,31 +1081,17 @@ def create_app(test_config=None):
                 return jsonify({"error": "Family not found"}), 404
 
             reuse_records = db.query(TokenReuseRecord).filter(TokenReuseRecord.token_family == family_id).all()
-            reused_map = {r.token_hash: r for r in reuse_records}
-
-            tokens = []
-            for m in members:
-                status = "reused" if m.token_hash in reused_map else ("rotated" if m.is_rotated else "active")
-                tokens.append({
-                    "token_hash": m.token_hash,
-                    "token_family": m.token_family,
-                    "parent_token_hash": m.parent_token_hash,
-                    "is_rotated": m.is_rotated,
-                    "rotated_at": m.rotated_at,
-                    "superseded_by": m.superseded_by,
-                    "user_id": m.user_id,
-                    "status": status,
-                    "reuse_details": {
-                        "reused_at": reused_map[m.token_hash].reused_at,
-                        "attempted_event_id": reused_map[m.token_hash].attempted_event_id
-                    } if m.token_hash in reused_map else None
-                })
+            families_dict, session_states = _project_family_tokens(
+                [family_id], members, reuse_records, db, include_reuse_details=True
+            )
+            tokens = families_dict.get(family_id, [])
 
             # Reconstruct chain from first member
             chain = reconstruct_chain(members[0].token_hash, db) if members else []
 
             return jsonify({
                 "token_family": family_id,
+                "session_state": session_states.get(family_id, "unknown"),
                 "tokens": tokens,
                 "chain": chain,
                 "reuse_count": len(reuse_records)

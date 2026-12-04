@@ -114,7 +114,8 @@ class TestCollectorSecurityConfig:
         except ValueError as e:
             assert sensitive_key not in str(e)
 
-    def test_startup_fails_missing_production_cors_origins(self):
+    def test_startup_fails_missing_production_cors_origins(self, monkeypatch):
+        monkeypatch.delenv("CORS_ALLOWED_ORIGINS", raising=False)
         with pytest.raises(ValueError) as excinfo:
             validate_and_load_cors_origins("production", app_config={})
         assert "CORS_ALLOWED_ORIGINS must be explicitly configured in production" in str(excinfo.value)

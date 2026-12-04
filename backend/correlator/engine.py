@@ -4,7 +4,7 @@ import json
 import logging
 import threading
 import copy
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from contextlib import contextmanager
 from typing import Dict, List, Optional, Any, Set, Tuple
 from backend.correlator.models import (
@@ -83,8 +83,9 @@ class TokenFamilyCorrelator:
     Provides idempotent, thread-safe correlation across concurrent and replayed events.
     """
 
-    def __init__(self):
+    def __init__(self, history_window_seconds: int = 3600):
         self._lock = threading.RLock()
+        self.history_window_seconds = history_window_seconds
         # Key: token_hash -> TokenRecord
         self.tokens: Dict[str, TokenRecord] = {}
         # Key: token_family -> List[token_hash]
@@ -105,6 +106,9 @@ class TokenFamilyCorrelator:
         self._token_usages: Dict[str, List[Dict[str, Any]]] = {}
         # User usage history: user_id -> List[Dict[str, Any]]
         self._user_usages: Dict[str, List[Dict[str, Any]]] = {}
+        # Event IDs already processed into in-memory state
+        self._processed_event_ids: Set[str] = set()
+        self._pending_retro_alerts: List[AlertRecord] = []
 
     def clear(self):
         """Clears in-memory correlation state thread-safely."""
@@ -119,6 +123,7 @@ class TokenFamilyCorrelator:
             self._alerts_seen.clear()
             self._token_usages.clear()
             self._user_usages.clear()
+            self._processed_event_ids.clear()
 
     def _snapshot(self) -> Dict[str, Any]:
         """Captures a deep copy of all in-memory correlation state."""
@@ -133,6 +138,7 @@ class TokenFamilyCorrelator:
             "_alerts_seen": copy.copy(self._alerts_seen),
             "_token_usages": copy.deepcopy(self._token_usages),
             "_user_usages": copy.deepcopy(self._user_usages),
+            "_processed_event_ids": copy.copy(self._processed_event_ids),
         }
 
     def _restore(self, snap: Dict[str, Any]):
@@ -147,6 +153,7 @@ class TokenFamilyCorrelator:
         self._alerts_seen = snap.get("_alerts_seen", set())
         self._token_usages = snap.get("_token_usages", {})
         self._user_usages = snap.get("_user_usages", {})
+        self._processed_event_ids = snap.get("_processed_event_ids", set())
 
     def _record_alert(
         self,
@@ -464,6 +471,100 @@ class TokenFamilyCorrelator:
                     self._restore(snap)
                 raise
 
+    def _sync_from_db(self, db_session: Any, exclude_event_id: Optional[str] = None) -> None:
+        """Hydrates in-memory state from persisted events not yet seen by this worker."""
+        try:
+            from backend.collector.db import Event as DBEvent
+            query = db_session.query(DBEvent)
+            if exclude_event_id:
+                query = query.filter(DBEvent.event_id != exclude_event_id)
+            rows = query.order_by(DBEvent.time.asc(), DBEvent.event_id.asc()).all()
+        except Exception:
+            return
+
+        for ev in rows:
+            if ev.event_id in self._processed_event_ids:
+                continue
+            self._process_event_internal(
+                {
+                    "event_id": ev.event_id,
+                    "event_type": ev.event_type,
+                    "time": ev.time,
+                    "user_id": ev.user_id,
+                    "token_hash": ev.token_hash,
+                    "token_family": ev.token_family,
+                    "parent_token_hash": ev.parent_token_hash,
+                    "ip_hash": ev.ip_hash,
+                    "country": ev.country,
+                    "device_id": ev.device_id,
+                    "user_agent_family": ev.user_agent_family,
+                    "endpoint": ev.endpoint,
+                    "result": ev.result,
+                },
+                db_session=None,
+                commit=False,
+            )
+
+    def _prune_usage_history(self, entries: List[Dict[str, Any]], reference_dt: datetime) -> List[Dict[str, Any]]:
+        """Bounds in-memory usage history to the configured rule/late-arrival window."""
+        if self.history_window_seconds <= 0 or not entries:
+            return entries
+        max_dt = max((e.get("datetime") for e in entries if e.get("datetime")), default=reference_dt)
+        if reference_dt > max_dt:
+            max_dt = reference_dt
+        cutoff = max_dt - timedelta(seconds=self.history_window_seconds)
+        return [e for e in entries if e.get("datetime") and e["datetime"] >= cutoff]
+
+    def _retroactive_status_check(
+        self,
+        detection_type: str,
+        token_hashes: List[str],
+        dt_cutoff: Optional[datetime],
+        cutoff_time_str: str,
+        meta_time_key: str,
+    ) -> Optional[DetectionRecord]:
+        """Re-evaluates buffered usage events when a revocation/expiration arrives late."""
+        if not dt_cutoff:
+            return None
+        first_det = None
+        excluded_types = ("token_revoked", "logout", "token_expired", "token_issued")
+        for th in token_hashes:
+            if not th:
+                continue
+            record = self.tokens.get(th)
+            if not record:
+                continue
+            for u in self._token_usages.get(th, []):
+                u_type = u.get("event_type", "")
+                u_dt = u.get("datetime")
+                if u_type in excluded_types or not u_dt or u_dt < dt_cutoff:
+                    continue
+                det = self._record_detection(
+                    detection_type=detection_type,
+                    token_hash=th,
+                    token_family=record.token_family,
+                    detected_at=u["time"],
+                    attempted_event_id=u["event_id"],
+                    severity="high",
+                    parent_token_hash=record.parent_token_hash,
+                    user_id=u.get("user_id") or record.user_id,
+                    chain_context=self._walk_forward_unlocked(self._find_root_unlocked(th)),
+                    metadata={
+                        meta_time_key: cutoff_time_str,
+                        "attempted_at": u["time"],
+                        "event_type": u_type,
+                        "device_id": u.get("device_id"),
+                        "ip_hash": u.get("ip_hash"),
+                    },
+                )
+                if first_det is None:
+                    first_det = det
+                for alert in reversed(self.alerts):
+                    if u["event_id"] in alert.event_refs and alert not in self._pending_retro_alerts:
+                        self._pending_retro_alerts.append(alert)
+                        break
+        return first_det
+
     def _process_event_internal(
         self,
         event_data: Dict[str, Any],
@@ -471,6 +572,9 @@ class TokenFamilyCorrelator:
         commit: bool = True
     ) -> Optional[Any]:
         event_id = event_data.get("event_id", "")
+        if db_session is not None:
+            self._sync_from_db(db_session, exclude_event_id=event_id)
+        self._pending_retro_alerts = []
         event_type = event_data.get("event_type", "")
         time = event_data.get("time", "")
         user_id = event_data.get("user_id") or "unknown"
@@ -759,26 +863,35 @@ class TokenFamilyCorrelator:
                                 detected_violation = det
                             break
 
-        # Record usage history (idempotently per event_id)
+        # Record usage history (idempotently per event_id, bounded by history_window_seconds)
         if dt_event:
             usage_entry = {
                 "event_id": event_id,
+                "event_type": event_type,
                 "time": time,
                 "datetime": dt_event,
+                "user_id": user_id,
                 "device_id": device_id,
                 "ip_hash": ip_hash,
                 "country": country,
             }
-            if token_hash not in self._token_usages:
-                self._token_usages[token_hash] = []
-            if not any(u["event_id"] == event_id for u in self._token_usages[token_hash]):
-                self._token_usages[token_hash].append(usage_entry)
+            if token_hash:
+                if token_hash not in self._token_usages:
+                    self._token_usages[token_hash] = []
+                if not any(u["event_id"] == event_id for u in self._token_usages[token_hash]):
+                    self._token_usages[token_hash].append(usage_entry)
+                self._token_usages[token_hash] = self._prune_usage_history(
+                    self._token_usages[token_hash], dt_event
+                )
 
             if user_id and user_id != "unknown":
                 if user_id not in self._user_usages:
                     self._user_usages[user_id] = []
                 if not any(u["event_id"] == event_id for u in self._user_usages[user_id]):
                     self._user_usages[user_id].append(usage_entry)
+                self._user_usages[user_id] = self._prune_usage_history(
+                    self._user_usages[user_id], dt_event
+                )
 
         # ---------------------------------------------------------
         # 3. TOKEN LIFECYCLE STATE MACHINE TRANSITIONS
@@ -877,16 +990,23 @@ class TokenFamilyCorrelator:
                 self._register_token(token)
                 family_to_revoke = family_to_revoke or family_id
 
+            revoked_hashes = [token_hash] if token_hash else []
             if family_to_revoke and family_to_revoke in self.families:
                 for th in self.families[family_to_revoke]:
                     if th in self.tokens:
                         self.tokens[th].status = TokenStatus.REVOKED
                         self.tokens[th].revoked_at = time
                         self.tokens[th].metadata["revoked_at"] = time
+                    if th not in revoked_hashes:
+                        revoked_hashes.append(th)
+            retro_det = self._retroactive_status_check("revoked_token_use", revoked_hashes, dt_event, time, "revoked_at")
+            if not detected_violation and retro_det:
+                detected_violation = retro_det
 
         elif event_type == "token_revoked":
             # Determine revocation scope: "family" or "token" (default)
             scope = event_data.get("revocation_scope") or event_data.get("metadata", {}).get("scope", "token")
+            revoked_hashes = [token_hash] if token_hash else []
             if scope == "family":
                 family_to_revoke = event_token_family or (self.tokens[token_hash].token_family if token_hash in self.tokens else None)
                 if token_hash in self.tokens:
@@ -899,6 +1019,8 @@ class TokenFamilyCorrelator:
                             self.tokens[th].status = TokenStatus.REVOKED
                             self.tokens[th].revoked_at = time
                             self.tokens[th].metadata["revoked_at"] = time
+                        if th not in revoked_hashes:
+                            revoked_hashes.append(th)
             else:
                 # Token-level revocation: invalidate only this specific token
                 if token_hash in self.tokens:
@@ -919,6 +1041,9 @@ class TokenFamilyCorrelator:
                         metadata={"revoked_at": time}
                     )
                     self._register_token(token)
+            retro_det = self._retroactive_status_check("revoked_token_use", revoked_hashes, dt_event, time, "revoked_at")
+            if not detected_violation and retro_det:
+                detected_violation = retro_det
 
         elif event_type == "token_expired":
             # Normal token expiration: sets status to EXPIRED; benign (zero alerts)
@@ -940,6 +1065,12 @@ class TokenFamilyCorrelator:
                     metadata={"expired_at": time}
                 )
                 self._register_token(token)
+            retro_det = self._retroactive_status_check("expired_token_use", [token_hash], dt_event, time, "expired_at")
+            if not detected_violation and retro_det:
+                detected_violation = retro_det
+
+        if event_id:
+            self._processed_event_ids.add(event_id)
 
         # ---------------------------------------------------------
         # 4. Synchronize with database session if provided
@@ -1149,7 +1280,8 @@ class TokenFamilyCorrelator:
 
             # 2. Store standardized alerts if detected
             from backend.collector.db import Alert as DBAlert
-            event_alerts = [a for a in self.alerts if event_id in a.event_refs]
+            pending_ids = {a.id for a in self._pending_retro_alerts}
+            event_alerts = [a for a in self.alerts if event_id in a.event_refs or a.id in pending_ids]
             for alert in event_alerts:
                 existing_alert = db_session.query(DBAlert).filter(
                     DBAlert.dedup_fingerprint == alert.dedup_fingerprint
