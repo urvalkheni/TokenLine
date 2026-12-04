@@ -68,6 +68,9 @@ class MigrationManager:
 
 def upgrade_001(conn, engine):
     """Initial schema migration: tables creation if not exist."""
+    is_postgres = getattr(getattr(engine, "dialect", None), "name", "") == "postgresql"
+    id_col = "id SERIAL PRIMARY KEY" if is_postgres else "id INTEGER PRIMARY KEY AUTOINCREMENT"
+
     conn.execute(text("""
         CREATE TABLE IF NOT EXISTS events (
             event_id VARCHAR PRIMARY KEY,
@@ -90,15 +93,15 @@ def upgrade_001(conn, engine):
             token_hash VARCHAR PRIMARY KEY,
             token_family VARCHAR NOT NULL,
             parent_token_hash VARCHAR,
-            is_rotated BOOLEAN NOT NULL DEFAULT 0,
+            is_rotated BOOLEAN NOT NULL DEFAULT FALSE,
             rotated_at VARCHAR,
             superseded_by VARCHAR,
             user_id VARCHAR NOT NULL
         )
     """))
-    conn.execute(text("""
+    conn.execute(text(f"""
         CREATE TABLE IF NOT EXISTS token_reuse_records (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            {id_col},
             token_hash VARCHAR NOT NULL,
             token_family VARCHAR NOT NULL,
             reused_at VARCHAR NOT NULL,
@@ -202,7 +205,7 @@ def upgrade_004(conn, engine):
             pass
     if "is_simulation" not in cols:
         try:
-            conn.execute(text("ALTER TABLE events ADD COLUMN is_simulation BOOLEAN DEFAULT 0"))
+            conn.execute(text("ALTER TABLE events ADD COLUMN is_simulation BOOLEAN DEFAULT FALSE"))
         except Exception:
             pass
 
