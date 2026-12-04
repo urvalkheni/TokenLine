@@ -62,7 +62,7 @@ router.post('/login', (req, res) => {
   eventService.emit('token_issued', {
     userId: user.id,
     sessionId: session.sessionId,
-    deviceId: deviceInfo.deviceId || session.sessionId,
+    deviceId: deviceInfo.deviceId || null,
     tokenFamilyId,
     tokenType: 'refresh_token',
     tokenIdentifier: hashedToken,
@@ -108,7 +108,7 @@ router.post('/refresh', (req, res) => {
       reason: 'session_revoked',
       tokenIdentifier: hashedToken,
       sessionId: tokenObj.sessionId,
-      deviceId: deviceInfo.deviceId || tokenObj.sessionId,
+      deviceId: deviceInfo.deviceId || null,
       userId: tokenObj.userId,
       tokenFamilyId: tokenObj.tokenFamilyId,
       deviceInfo,
@@ -123,7 +123,7 @@ router.post('/refresh', (req, res) => {
     eventService.emit('refresh_reuse_detected', {
       userId: tokenObj.userId,
       sessionId: tokenObj.sessionId,
-      deviceId: deviceInfo.deviceId || tokenObj.sessionId,
+      deviceId: deviceInfo.deviceId || null,
       tokenFamilyId: tokenObj.tokenFamilyId,
       reusedTokenIdentifier: hashedToken,
       deviceInfo,
@@ -155,7 +155,7 @@ router.post('/refresh', (req, res) => {
   eventService.emit('token_refreshed', {
     userId: tokenObj.userId,
     sessionId: tokenObj.sessionId,
-    deviceId: deviceInfo.deviceId || tokenObj.sessionId,
+    deviceId: deviceInfo.deviceId || null,
     tokenFamilyId: tokenObj.tokenFamilyId,
     parentIdentifier: hashedToken,
     successorIdentifier: newHashedToken,
@@ -179,7 +179,7 @@ router.post('/logout', requireAuth, (req, res) => {
   eventService.emit('logout', {
     userId,
     sessionId,
-    deviceId: deviceInfo.deviceId || sessionId,
+    deviceId: deviceInfo.deviceId || null,
     tokenFamilyId,
     deviceInfo,
     endpoint: req.originalUrl || req.path

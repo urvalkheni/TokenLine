@@ -18,7 +18,7 @@ router.get('/profile', requireAuth, (req, res) => {
   eventService.emit('token_used', {
     userId,
     sessionId,
-    deviceId: deviceInfo.deviceId || sessionId,
+    deviceId: deviceInfo.deviceId || null,
     tokenFamilyId,
     deviceInfo,
     endpoint: req.originalUrl || req.path || '/api/profile'
