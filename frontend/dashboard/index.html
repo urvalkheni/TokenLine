@@ -93,7 +93,13 @@
           <div class="activity-section">
             <div class="section-title-bar">
               <h3>Recent Ingested Events</h3>
-              <span class="badge" id="live-indicator">LOADING</span>
+              <div class="title-bar-actions">
+                <label class="auto-refresh-toggle">
+                  <input type="checkbox" id="auto-refresh-toggle" checked> Auto-refresh
+                </label>
+                <button type="button" id="refresh-dashboard-btn" class="refresh-btn">Refresh</button>
+                <span class="badge" id="live-indicator">LOADING</span>
+              </div>
             </div>
             <div class="feed-table-container">
               <table class="data-table">
@@ -172,15 +178,25 @@
               </select>
             </div>
             <div class="filter-group">
-              <label for="filter-type">Detection Type:</label>
+              <label for="filter-type">Detection Rule / Type:</label>
               <select id="filter-type">
                 <option value="all">All Types</option>
-                <option value="refresh_reuse_detected">Refresh Token Reuse</option>
-                <option value="replay_detected">Replay Attack</option>
-                <option value="token_expired">Expired Token Use</option>
+                <option value="RULE-TOKEN-REUSE">Refresh Token Reuse (RULE-TOKEN-REUSE)</option>
+                <option value="RULE-REVOKED-USE">Revoked Token Use (RULE-REVOKED-USE)</option>
+                <option value="RULE-EXPIRED-USE">Expired Token Use (RULE-EXPIRED-USE)</option>
+                <option value="RULE-CONCURRENT-USE">Concurrent Use (RULE-CONCURRENT-USE)</option>
+                <option value="RULE-IMPOSSIBLE-TRAVEL">Impossible Travel (RULE-IMPOSSIBLE-TRAVEL)</option>
+                <option value="refresh_reuse_detected">Refresh Token Reuse (Demo)</option>
+                <option value="replay_detected">Replay Attack (Demo)</option>
+                <option value="token_expired">Expired Token Use (Demo)</option>
               </select>
             </div>
+            <div class="filter-group">
+              <button type="button" id="refresh-alerts-btn" class="refresh-btn">Refresh</button>
+            </div>
           </div>
+
+          <div id="alerts-feedback" class="alerts-feedback" role="status" aria-live="polite"></div>
 
           <!-- Alerts list -->
           <div class="alerts-section card">
@@ -188,8 +204,8 @@
               <thead>
                 <tr>
                   <th>Severity</th>
-                  <th>Detection Type</th>
-                  <th>Token ID</th>
+                  <th>Rule &amp; Alert ID</th>
+                  <th>Family &amp; Trigger Event</th>
                   <th>Timestamp</th>
                   <th>Status</th>
                   <th>Action</th>

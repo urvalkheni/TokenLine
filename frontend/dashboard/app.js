@@ -127,7 +127,9 @@ const MOCK_EVENTS = [
 // --- APP STATE ---
 let activeTab = 'dashboard';
 let eventsList = [];
+let alertsList = [];
 let selectedTimelineEvent = null;
+let autoRefreshTimer = null;
 let dataMode = (typeof sessionStorage !== 'undefined'
   ? sessionStorage.getItem('tokenline.dataMode')
   : null) || 'live';
@@ -143,9 +145,40 @@ document.addEventListener('DOMContentLoaded', () => {
   setupNavigation();
   setupSearch();
   setupDataSettings();
+  setupRefreshControls();
   loadDashboardData();
   setupAlertsView();
 });
+
+function setupRefreshControls() {
+  const refreshDashBtn = document.getElementById('refresh-dashboard-btn');
+  const refreshAlertsBtn = document.getElementById('refresh-alerts-btn');
+  const autoRefreshToggle = document.getElementById('auto-refresh-toggle');
+
+  refreshDashBtn?.addEventListener('click', () => loadDashboardData());
+  refreshAlertsBtn?.addEventListener('click', () => renderAlerts());
+  autoRefreshToggle?.addEventListener('change', () => syncAutoRefresh());
+  syncAutoRefresh();
+}
+
+function syncAutoRefresh() {
+  if (autoRefreshTimer) {
+    clearInterval(autoRefreshTimer);
+    autoRefreshTimer = null;
+  }
+  const autoRefreshToggle = document.getElementById('auto-refresh-toggle');
+  const enabled = autoRefreshToggle ? autoRefreshToggle.checked : true;
+  if (dataMode === 'live' && enabled && typeof setInterval === 'function') {
+    autoRefreshTimer = setInterval(() => {
+      if (dataMode !== 'live') return;
+      if (activeTab === 'dashboard') {
+        loadDashboardData();
+      } else if (activeTab === 'alerts') {
+        renderAlerts();
+      }
+    }, 10000);
+  }
+}
 
 // --- NAVIGATION & ROUTING ---
 function setupNavigation() {
@@ -279,6 +312,7 @@ function setupDataSettings() {
   modeSelect.addEventListener('change', () => {
     dataMode = modeSelect.value;
     sessionStorage.setItem('tokenline.dataMode', dataMode);
+    syncAutoRefresh();
     loadDashboardData();
   });
 
@@ -297,6 +331,7 @@ function setupDataSettings() {
       message.textContent = 'Settings saved. Connecting to the collector…';
       dataMode = modeSelect.value;
       sessionStorage.setItem('tokenline.dataMode', dataMode);
+      syncAutoRefresh();
       loadDashboardData();
     } catch (error) {
       message.textContent = error.message;
@@ -312,6 +347,7 @@ async function loadDashboardData() {
   showTableMessage(dataMode === 'demo' ? 'Loading demo events…' : 'Loading live events…');
   let events;
   let families = {};
+  let liveAlerts = null;
   try {
     events = await getEvents();
     if (dataMode === 'live') {
@@ -324,6 +360,17 @@ async function loadDashboardData() {
         }
       } catch (error) {
         families = {};
+      }
+      if (typeof TokenLineApi !== 'undefined' && typeof TokenLineApi.getAlerts === 'function') {
+        try {
+          const fetchedAlerts = await TokenLineApi.getAlerts();
+          if (Array.isArray(fetchedAlerts)) {
+            liveAlerts = fetchedAlerts;
+            alertsList = fetchedAlerts;
+          }
+        } catch (error) {
+          liveAlerts = null;
+        }
       }
     }
   } catch (error) {
@@ -351,13 +398,15 @@ async function loadDashboardData() {
       !rotatedTokens.has(tokenHash) &&
       !['logout', 'token_expired', 'token_revoked'].includes(event.event_type)
     ).length;
-  const alertCount = events.filter(e => 
-    e.event_type.includes('reuse') || 
-    (e.event_type.includes('expired') && e.event_type !== 'token_expired') || 
-    e.event_type.includes('suspicious') || 
-    e.event_type.includes('replay') ||
-    (e.event_type === 'token_used' && e.result === 'rejected')
-  ).length;
+  const alertCount = dataMode === 'live' && Array.isArray(liveAlerts)
+    ? liveAlerts.length
+    : events.filter(e => 
+        e.event_type.includes('reuse') || 
+        (e.event_type.includes('expired') && e.event_type !== 'token_expired') || 
+        e.event_type.includes('suspicious') || 
+        e.event_type.includes('replay') ||
+        (e.event_type === 'token_used' && e.result === 'rejected')
+      ).length;
   const revokedCount = new Set(events
     .filter(e => e.event_type === 'token_revoked' || e.event_type === 'logout')
     .map(e => e.token_hash)
@@ -434,7 +483,7 @@ async function loadDashboardData() {
 }
 
 // --- 2. TIMELINE VISUALIZER ---
-async function renderTimelineForToken(tokenHash) {
+async function renderTimelineForToken(tokenHashOrFamily, targetEventId = null, linkedAlert = null) {
   let events;
   try {
     events = await getEvents();
@@ -442,10 +491,15 @@ async function renderTimelineForToken(tokenHash) {
     showTableMessage(error.message, document.getElementById('timeline-flow-container'));
     return;
   }
-  document.getElementById('current-chain-id').textContent = maskToken(tokenHash);
+  document.getElementById('current-chain-id').textContent = maskToken(tokenHashOrFamily);
 
-  // Find the family for this token
-  const currentEvent = events.find(e => e.token_hash === tokenHash || e.parent_token_hash === tokenHash);
+  // Find the family for this token or family ID
+  const currentEvent = events.find(e =>
+    (targetEventId && e.event_id === targetEventId) ||
+    e.token_family === tokenHashOrFamily ||
+    e.token_hash === tokenHashOrFamily ||
+    e.parent_token_hash === tokenHashOrFamily
+  );
   if (!currentEvent) {
     const flowContainer = document.getElementById('timeline-flow-container');
     flowContainer.textContent = '';
@@ -545,24 +599,27 @@ async function renderTimelineForToken(tokenHash) {
     treeContainer.appendChild(nodeDiv);
   });
 
-  // Render default first event context
+  // Render default or targeted event context
   if (familyEvents.length > 0) {
-    showEventDetails(familyEvents[0]);
+    const targetEvent = (targetEventId && familyEvents.find(e => e.event_id === targetEventId)) || familyEvents[0];
+    showEventDetails(targetEvent, linkedAlert);
   }
 }
 
-function showEventDetails(event) {
+function showEventDetails(event, linkedAlert = null) {
   selectedTimelineEvent = event;
   const detailPanel = document.getElementById('timeline-detail-content');
   
-  // Custom metadata messages based on event type
-  let rationale = "Operation succeeded under normal conditions.";
-  if (event.event_type === 'refresh_reuse_detected') {
-    rationale = `CRITICAL ALERT: Token was previously rotated and has already expired. Replay attempt rejected at ${formatDate(event.time)}.`;
-  } else if (event.event_type === 'suspicious_location') {
-    rationale = `WARN: Access accepted but geocontext shifted to ${event.country} from proxy terminal ID ${event.device_id}.`;
-  } else if (event.event_type === 'token_expired') {
-    rationale = `DENIED: Access rejected because token expired at ${formatDate(event.time)}.`;
+  // Custom metadata messages based on event type or linked backend alert
+  let rationale = linkedAlert?.explanation || "Operation succeeded under normal conditions.";
+  if (!linkedAlert?.explanation) {
+    if (event.event_type === 'refresh_reuse_detected') {
+      rationale = `CRITICAL ALERT: Token was previously rotated and has already expired. Replay attempt rejected at ${formatDate(event.time)}.`;
+    } else if (event.event_type === 'suspicious_location') {
+      rationale = `WARN: Access accepted but geocontext shifted to ${event.country} from proxy terminal ID ${event.device_id}.`;
+    } else if (event.event_type === 'token_expired') {
+      rationale = `DENIED: Access rejected because token expired at ${formatDate(event.time)}.`;
+    }
   }
 
   detailPanel.textContent = '';
@@ -597,6 +654,11 @@ function showEventDetails(event) {
   };
 
   addDetailRow('Event ID', event.event_id, true);
+  if (linkedAlert?.id) {
+    addDetailRow('Alert ID', `${linkedAlert.id} (${linkedAlert.rule_id || ''})`, true);
+  }
+  addDetailRow('Token Family', event.token_family, true);
+  addDetailRow('Parent Token', event.parent_token_hash || 'None', true);
   addDetailRow('Action', event.event_type, false, true);
   addDetailRow('User', event.user_id);
   addDetailRow('Endpoint', event.endpoint, true);
@@ -625,18 +687,164 @@ function setupAlertsView() {
   document.getElementById('filter-type').addEventListener('change', renderAlerts);
 }
 
+function setAlertsFeedback(message, tone = '') {
+  const feedback = document.getElementById('alerts-feedback');
+  if (!feedback) return;
+  feedback.className = tone ? `alerts-feedback ${tone}` : 'alerts-feedback';
+  feedback.textContent = message || '';
+}
+
+async function handleAcknowledgeAlert(alertId) {
+  setAlertsFeedback(`Updating alert ${alertId}…`);
+  try {
+    const updated = await TokenLineApi.updateAlertStatus(alertId, 'acknowledged');
+    setAlertsFeedback(`Alert ${updated.id || alertId} marked as ${updated.status || 'acknowledged'}.`, 'success');
+    await renderAlerts();
+    if (activeTab === 'dashboard') {
+      await loadDashboardData();
+    }
+  } catch (error) {
+    setAlertsFeedback(error.message || 'Unable to update alert status.', 'error');
+  }
+}
+
 async function renderAlerts() {
+  const severityFilter = document.getElementById('filter-severity').value;
+  const typeFilter = document.getElementById('filter-type').value;
+  const alertsTable = document.getElementById('alerts-table-body');
+  alertsTable.textContent = '';
+
+  if (dataMode === 'live' && typeof TokenLineApi !== 'undefined' && typeof TokenLineApi.getAlerts === 'function') {
+    let persistedAlerts;
+    try {
+      persistedAlerts = await TokenLineApi.getAlerts();
+      if (!Array.isArray(persistedAlerts)) throw new Error('Collector returned an invalid alerts response.');
+      alertsList = persistedAlerts;
+      setCollectorStatus('Collector connected · Live data', 'healthy');
+    } catch (error) {
+      const authFailure = error.status === 401 || error.status === 403;
+      setCollectorStatus(authFailure ? 'Authentication required' : 'Collector unavailable', authFailure ? 'auth' : 'error');
+      showTableMessage(error.message, alertsTable);
+      return;
+    }
+
+    persistedAlerts.forEach(alert => {
+      const sev = (alert.severity || 'medium').toLowerCase();
+      const ruleId = alert.rule_id || '';
+      if (severityFilter !== 'all' && sev !== severityFilter) return;
+      if (typeFilter !== 'all' && ruleId !== typeFilter) return;
+
+      const tr = document.createElement('tr');
+      const severityLabel = sev.charAt(0).toUpperCase() + sev.slice(1);
+      const isHighSev = sev === 'critical' || sev === 'high';
+      const severityStyle = isHighSev
+        ? 'background-color: var(--color-danger-bg); color: var(--color-danger); border: 1px solid var(--color-danger); padding: 3px 9px; border-radius: 4px; display: inline-block;'
+        : 'background-color: var(--color-surface-alt); color: var(--color-text-primary); border: 1px solid var(--color-border); padding: 3px 9px; border-radius: 4px; display: inline-block;';
+
+      const tdSev = document.createElement('td');
+      const sevSpan = document.createElement('span');
+      sevSpan.className = 'badge';
+      sevSpan.style.cssText = severityStyle;
+      sevSpan.textContent = severityLabel;
+      tdSev.appendChild(sevSpan);
+      tr.appendChild(tdSev);
+
+      const tdRule = document.createElement('td');
+      const strongRule = document.createElement('strong');
+      strongRule.style.color = isHighSev ? 'var(--color-danger)' : 'var(--color-text-primary)';
+      strongRule.textContent = ruleId || alert.title || 'ALERT';
+      tdRule.appendChild(strongRule);
+
+      const idDiv = document.createElement('div');
+      idDiv.className = 'alert-subtext code-font';
+      idDiv.title = alert.id || '';
+      idDiv.textContent = `ID: ${alert.id || ''}`;
+      tdRule.appendChild(idDiv);
+
+      if (alert.explanation) {
+        const expDiv = document.createElement('div');
+        expDiv.className = 'alert-subtext';
+        expDiv.textContent = alert.explanation;
+        tdRule.appendChild(expDiv);
+      }
+      tr.appendChild(tdRule);
+
+      const tdTarget = document.createElement('td');
+      tdTarget.className = 'code-font';
+      const famDiv = document.createElement('div');
+      famDiv.textContent = alert.token_family_id || maskToken(alert.token_hash);
+      tdTarget.appendChild(famDiv);
+      const triggerEventId = Array.isArray(alert.event_refs) && alert.event_refs.length > 0 ? alert.event_refs[0] : null;
+      if (triggerEventId) {
+        const evtDiv = document.createElement('div');
+        evtDiv.className = 'alert-subtext';
+        evtDiv.textContent = `Event: ${triggerEventId}`;
+        tdTarget.appendChild(evtDiv);
+      }
+      tr.appendChild(tdTarget);
+
+      const tdTime = document.createElement('td');
+      tdTime.textContent = formatDate(alert.timestamp || alert.time);
+      tr.appendChild(tdTime);
+
+      const tdStatus = document.createElement('td');
+      const statusPill = document.createElement('span');
+      const alertStatus = alert.status || 'open';
+      statusPill.className = alertStatus === 'open' ? 'pill danger' : 'pill success';
+      statusPill.textContent = alertStatus;
+      tdStatus.appendChild(statusPill);
+      tr.appendChild(tdStatus);
+
+      const tdBtn = document.createElement('td');
+      const actionWrap = document.createElement('div');
+      actionWrap.className = 'action-group';
+
+      const invBtn = document.createElement('button');
+      invBtn.type = 'button';
+      invBtn.className = 'nav-item active';
+      invBtn.style.cssText = 'padding: 6px 12px; font-size:12px; border-radius:4px;';
+      invBtn.textContent = 'Investigate';
+      invBtn.addEventListener('click', () => {
+        const targetLookup = alert.token_family_id || alert.token_hash;
+        renderTimelineForToken(targetLookup, triggerEventId, alert);
+        switchTab('timeline');
+      });
+      actionWrap.appendChild(invBtn);
+
+      if (alertStatus === 'open') {
+        const ackBtn = document.createElement('button');
+        ackBtn.type = 'button';
+        ackBtn.className = 'triage-btn';
+        ackBtn.textContent = 'Acknowledge';
+        ackBtn.addEventListener('click', () => handleAcknowledgeAlert(alert.id));
+        actionWrap.appendChild(ackBtn);
+      }
+
+      tdBtn.appendChild(actionWrap);
+      tr.appendChild(tdBtn);
+      alertsTable.appendChild(tr);
+    });
+
+    if (alertsTable.children.length === 0) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 6;
+      td.className = 'placeholder-text';
+      td.style.textAlign = 'center';
+      td.textContent = 'No matching security alerts found.';
+      tr.appendChild(td);
+      alertsTable.appendChild(tr);
+    }
+    return;
+  }
+
   let events;
   try {
     events = await getEvents();
   } catch (error) {
-    showTableMessage(error.message, document.getElementById('alerts-table-body'));
+    showTableMessage(error.message, alertsTable);
     return;
   }
-  const severityFilter = document.getElementById('filter-severity').value;
-  const typeFilter = document.getElementById('filter-type').value;
-  const alertsTable = document.getElementById('alerts-table-body');
-  
   alertsTable.textContent = '';
 
   // Extract alert events

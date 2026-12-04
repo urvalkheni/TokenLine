@@ -65,14 +65,27 @@
 
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) {
+      const isReadMethod = !options.method || options.method.toUpperCase() === 'GET';
       const message = response.status === 401
         ? 'Authentication required. Add a read-capable API key in Dashboard Settings.'
         : response.status === 403
-          ? 'This API key does not have permission to read collector data.'
+          ? (isReadMethod
+              ? 'This API key does not have permission to read collector data.'
+              : (payload.message || 'Admin API key required for this action.'))
           : payload.message || `Collector request failed with status ${response.status}.`;
       throw new ApiError(response.status, payload.code || 'request_failed', message);
     }
     return payload;
+  }
+
+  function buildQuery(params = {}) {
+    const parts = [];
+    Object.entries(params).forEach(([key, value]) => {
+      if (value !== undefined && value !== null && value !== '' && value !== 'all') {
+        parts.push(`${encodeURIComponent(key)}=${encodeURIComponent(String(value))}`);
+      }
+    });
+    return parts.length ? `?${parts.join('&')}` : '';
   }
 
   global.TokenLineApi = Object.freeze({
@@ -81,6 +94,12 @@
     getConfig,
     request,
     getEvents: () => request('/events?limit=100'),
+    getAlerts: (params = {}) => request(`/alerts${buildQuery({ limit: 100, ...params })}`),
+    updateAlertStatus: (alertId, status) => request(`/alerts/${encodeURIComponent(alertId)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status }),
+    }),
     getFamilies: () => request('/families'),
     getFamilyDetail: (familyId) => request(`/families/${encodeURIComponent(familyId)}`),
     getScenarios: () => request('/scenarios'),

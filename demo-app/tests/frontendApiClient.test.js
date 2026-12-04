@@ -119,4 +119,52 @@ describe('shared frontend collector API client', () => {
     expect(api.getEvents).toHaveBeenCalledTimes(1);
     expect(statusEvents.at(-1).detail.state).toBe('auth');
   });
+
+  test('fetches persisted alerts and supports admin status acknowledgement', async () => {
+    const fetch = jest.fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ([{ id: 'alert-123', rule_id: 'RULE-TOKEN-REUSE', status: 'open' }]),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ id: 'alert-123', rule_id: 'RULE-TOKEN-REUSE', status: 'acknowledged' }),
+      });
+    const { api } = loadApi(fetch);
+    api.configure({ baseUrl: 'http://127.0.0.1:5000', apiKey: 'admin-secret' });
+
+    const alerts = await api.getAlerts({ rule_id: 'RULE-TOKEN-REUSE' });
+    expect(alerts).toEqual([{ id: 'alert-123', rule_id: 'RULE-TOKEN-REUSE', status: 'open' }]);
+    expect(fetch).toHaveBeenNthCalledWith(
+      1,
+      'http://127.0.0.1:5000/api/alerts?limit=100&rule_id=RULE-TOKEN-REUSE',
+      expect.any(Object),
+    );
+
+    const updated = await api.updateAlertStatus('alert-123', 'acknowledged');
+    expect(updated.status).toBe('acknowledged');
+    expect(fetch).toHaveBeenNthCalledWith(
+      2,
+      'http://127.0.0.1:5000/api/alerts/alert-123',
+      expect.objectContaining({
+        method: 'PATCH',
+        body: JSON.stringify({ status: 'acknowledged' }),
+      }),
+    );
+  });
+
+  test('surfaces 403 error message when read-only key attempts alert acknowledgement', async () => {
+    const fetch = jest.fn().mockResolvedValue({
+      ok: false,
+      status: 403,
+      json: async () => ({ code: 'forbidden', message: 'Insufficient permissions for this action.' }),
+    });
+    const { api } = loadApi(fetch);
+    api.configure({ baseUrl: 'http://127.0.0.1:5000', apiKey: 'read-secret' });
+
+    await expect(api.updateAlertStatus('alert-123', 'acknowledged')).rejects.toMatchObject({
+      status: 403,
+      message: 'Insufficient permissions for this action.',
+    });
+  });
 });
