@@ -82,14 +82,23 @@ function emit(eventName, payload = {}) {
     ...payload,
   };
   
-  const sensitiveKeys = ['rawRefreshToken', 'rawAccessToken', 'password', 'refreshToken', 'accessToken', 'token', 'rawToken'];
+  const sensitiveKeys = ['rawRefreshToken', 'rawAccessToken', 'password', 'refreshToken', 'accessToken', 'token', 'rawToken', 'sessionId'];
   let foundSensitive = false;
   
   for (const key of Object.keys(eventLog)) {
     if (sensitiveKeys.includes(key) || key.toLowerCase() === 'authorization') {
-      foundSensitive = true;
+      if (key !== 'sessionId') {
+        foundSensitive = true;
+      }
       delete eventLog[key];
     }
+  }
+
+  if (eventLog.deviceInfo && typeof eventLog.deviceInfo === 'object') {
+    eventLog.deviceInfo = {
+      deviceId: eventLog.deviceInfo.deviceId || null,
+      deviceName: eventLog.deviceInfo.deviceName || null,
+    };
   }
 
   if (foundSensitive) {
@@ -131,7 +140,21 @@ function emit(eventName, payload = {}) {
     return Promise.resolve({ skipped: true, reason: 'missing_ip_hash' });
   }
 
-  const device_id = payload.deviceId || payload.deviceInfo?.deviceId || payload.sessionId || (process.env.NODE_ENV === 'test' ? 'test-device' : null);
+  const explicitDeviceId = payload.deviceId || payload.deviceInfo?.deviceId || null;
+  let device_id = explicitDeviceId;
+  if (!device_id && payload.deviceInfo?.userAgent) {
+    device_id = 'dev-' + crypto.createHash('sha256')
+      .update(`${payload.deviceInfo.userAgent}|${rawIp || ''}`)
+      .digest('hex')
+      .slice(0, 12);
+  } else if (!device_id && payload.sessionId) {
+    device_id = 'dev-' + crypto.createHash('sha256')
+      .update(String(payload.sessionId))
+      .digest('hex')
+      .slice(0, 12);
+  } else if (!device_id && process.env.NODE_ENV === 'test') {
+    device_id = 'test-device';
+  }
   if (!device_id) {
     console.warn(`[EVENT DEFERRED] Missing required field device_id for event ${mappedEventType}`);
     return Promise.resolve({ skipped: true, reason: 'missing_device_id' });
